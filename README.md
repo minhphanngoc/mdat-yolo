@@ -1,0 +1,145 @@
+# MDAT-YOLO: vehicle and pedestrian detection in fog, darkness and rain
+
+Replication and extension of Biswas et al., *Multi-dimensional attention transformer for vehicle and pedestrian
+detection in adverse weather*, Sci Rep 16, 12624 (2026): baseline YOLO vs MDAT-YOLO (DWConv_O + ODConv++ + C3TR) and its
+ablations, trained and tested under **fog**, **low light (dark)** and **rain**, with a severity sweep, a small/occluded
+object analysis and a Gradio demo. Everything can be driven from `run_project.ipynb`.
+
+## Status: what has and has not been run
+
+| Part | State |
+|---|---|
+| Fog / dark / rain generators, metrics and slicing, variant parsing, data preparation, report generation | Tested without PyTorch (40 tests pass); data prep and evaluation also dry-run end to end with a stub detector |
+| Network modules, training, the earlier (legacy-layout) pipeline | Run on GMU Hopper (quick and full runs, evaluation, demo) |
+| Paper layout of the modules (Fig. 3), the stabilised C3TR, the paper preset, the dark/rain conditions with real training | **Written but not yet run with PyTorch.** `tests/test_surgery.py` (needs ultralytics) builds every variant and runs a forward pass; run `pytest` first, then `PRESET = "quick"` in the notebook |
+| Results of this version | None yet |
+
+Results from before this rewrite used the *legacy* layout (ODConv++ inside bottlenecks, DWConv_O on every 3x3 conv) and are
+not comparable with this version; new runs go to new folders (`runs_<preset>_<condition>`).
+
+## Setup
+
+```bash
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+# install PyTorch for your machine first (see requirements.txt), then:
+pip install -r requirements.txt
+pytest                             # torch-free tests always run; module/surgery tests need torch and ultralytics
+```
+
+## Pipeline
+
+```bash
+python prepare_data.py --condition fog     # also: --condition dark --out data/vocdark, rain (VOC2007 download ~900 MB)
+python train.py --data data/vocfog/data.yaml    # variants: see --variants (default = the paper's 7 ablation rows)
+python evaluate.py                         # 5 severities, slices, FPS, params -> results/   (condition read from the dataset)
+python demo.py --runs fog=runs dark=runs_dark rain=runs_rain
+```
+
+Or just open `run_project.ipynb`: set `PRESET` (`quick` / `full` / `paper`) and `CONDITIONS`, then run the cells.
+Smoke test first: `python train.py --variants full --epochs 1 --device cpu --base yolov5nu`.
+Keep all commands in the project root (checkpoints store the `mdat.modules` classes and need `import mdat` to load).
+
+### The three presets
+
+| | `quick` | `full` | `paper` |
+|---|---|---|---|
+| Data | VOC2007 subset 300/100/200 | VOC2007 subset 2000/400/1000 | VOC2012 trainval, 70/20/10 split (paper) |
+| Degradation levels in train/val | 0-4 | 0-4 | 1-3 (light/medium/heavy), paper's fog algorithm |
+| Model | `yolov5nu` | `yolov5su` | `yolov5su` |
+| Start | pretrained | pretrained | random init |
+| Schedule | 3 epochs | 60 epochs | up to 300, patience 10, AdamW lr 0.001, batch 16, seed 42 |
+| Variants | 5 (leave-one-out) | 5 (leave-one-out) | 7 (paper's Table 8) |
+
+`paper` is as close to the paper's VOC-Foggy protocol as the text allows. Its optimiser and whether the paper started from
+pretrained weights are not stated; AdamW and random init are my choices (`SCRATCH = False` switches to pretrained).
+
+## The conditions
+
+All three are applied to the same VOC images at five levels (0 = unchanged, 1..4 = increasing strength):
+
+| Condition | Levels | Generator | Paper counterpart |
+|---|---|---|---|
+| `fog` | clear, light, medium, heavy, dense | atmospheric scattering model (default) or the paper's Algorithms 1-3 (`--fog-method paper`) | VOC-Foggy (also synthetic) |
+| `dark` | day, dusk, dim, dark, night | gamma + exposure drop, desaturation, shot/read noise | ExDark (real low-light photos) |
+| `rain` | dry, drizzle, rain, heavy rain, downpour | slanted streaks, grey veil, darkening, slight blur | Rainy (real, Roboflow) |
+
+`dark` and `rain` are my own approximations, not the paper's data. Absolute mAP therefore cannot match the paper's
+ExDark / Rainy numbers; the question to ask is whether the *differences between variants* have the same sign and size.
+`evaluate.py` prints the paper's Table 8 values next to ours.
+
+## What was built
+
+| Paper component | Here | Where (paper's Fig. 3) |
+|---|---|---|
+| ODConv++ | `ODConv2d`, `ODConvBlock` | replaces the first down-sampling conv of the backbone (layer 1) |
+| DWConv_O | `DWConv_O` (depthwise conv, ECA or SE, 1x1 pointwise) | backbone layers 3 and 5, and every conv in the neck (10, 14, 18, 21) |
+| C3TR | `C3TR` (C3 with a transformer block) | last backbone C3 (8) and last neck C3 (23) |
+| Inner-EIoU loss | optional `--inner-iou RATIO` (`mdat/loss.py`) | approximation on top of CIoU; off by default |
+| Base model | `yolov5su` | the paper modifies YOLOv5s; the `u` variant has the same C3 backbone with an anchor-free head |
+
+Modules are swapped into the standard model after it is built (`mdat/surgery.py`), so a variant is three on/off flags
+(`od`, `dw`, `tr`; keys like `od1dw0tr1`). `baseline` = all off, `full` = all on. Sets: `paper` (baseline, +B, +B+C, +C, +A,
++A+B, full), `loo` (baseline, full, no_od, no_dw, no_tr), `core` (baseline, full). `--layout legacy` restores my first interpretation.
+
+## Where this deviates from, or guesses beyond, the paper
+
+- **ODConv++**: the paper gives a formula (Eq. 1-4) but no kernel count, heads or controller size. I use avg+max pooled
+  descriptor -> shared controller -> four heads, the spatial/filter/kernel heads conditioned on the channel attention
+  ("cross-dimension fusion"), 4 base kernels, GroupNorm in the controller (batch size 1 works).
+- **C3TR**: 4 heads, one transformer layer. The plain YOLOv5 transformer layer did **not train from random init** in my
+  Hopper runs (NaN, or no learning); the default is now a stabilised layer (pre-LayerNorm, zero-initialised output
+  projections; `--no-tr-stable` restores the original). The paper does not say how it trained C3TR.
+- **DWConv_O**: kernel size 3 (1 for the neck's 1x1 convs), ECA attention; the paper's "kernel fusion" of adjacent
+  depthwise layers is not implemented separately (BatchNorm folding via `model.fuse()` applies).
+- **Parameter count**: the paper reports 5.8 M parameters for MDAT-YOLO; with the Ultralytics anchor-free head ours is larger.
+- **Pretrained starts** (`full` preset): layers whose name and shape are unchanged inherit the pretrained weights; replaced
+  layers start from scratch, which favours the baseline. `paper` and `SCRATCH = True` avoid this.
+- **Single runs**: the paper trained every model once and its gains are small (VOC-Foggy: 65.14 vs 64.98 for YOLOv5s in the
+  comparison table, 65.14 vs 63.00 in the ablation table). A difference that size is not evidence without several seeds:
+  `SEED` and `VARIANT_SET = "core"` in the notebook make that cheap.
+- **Datasets/metrics**: VOC subsets, not RTTS/ExDark/Rainy; mAP@0.5 and mAP@[.5:.95] are computed by `mdat/analysis.py`
+  (COCO-style 101-point AP), not Ultralytics' `val`.
+
+## Extra analyses from the instructor feedback
+
+1. **Severity**: every variant is scored at five levels of each condition; plots in `results_*/`
+   (`map_vs_severity.png`, `ablation_drop.png`, `slice_map.png`) and tables in `report.md`.
+2. **Challenging cases**: ground-truth objects are tagged *small* (sqrt(area) < 64 px at 640; `--small-px`), *occluded* (VOC
+   flag, or another box covers >= 30%) and *truncated*. mAP and recall are reported per slice, and `results_*/qualitative/`
+   holds side-by-side wins **and** losses of full vs baseline. Slice AP ignores predictions that match objects outside the
+   slice (COCO-style ignore regions).
+3. **Robustness**: `TRAIN_LEVELS = "0"` (notebook) or `prepare_data.py --train-levels 0` trains on clean images only and
+   tests in fog/dark/rain, which is the experiment that matches the paper's motivation.
+
+## Demo
+
+Upload a road photo, pick fog / dark / rain, move the strength slider; the baseline and the selected model are shown side by
+side with boxes, confidences and a detection table; "Sweep all five levels" tabulates detections across severities. The three
+checkboxes choose which trained variant runs on the right (a network trained with a module cannot have it switched off at
+inference). Each condition uses its own trained models (`--runs fog=DIR dark=DIR rain=DIR`). Device is chosen automatically
+(CUDA, Apple MPS, else CPU). ODConv uses per-sample grouped convolutions, which can be slow on CPU/MPS.
+
+## Files
+
+```
+run_project.ipynb  the whole project in one notebook
+prepare_data.py    VOC -> degraded YOLO dataset (+ object metadata, info.json)
+train.py           trains variants
+evaluate.py        severity sweep, slices, FPS/params, plots, report (with the paper's numbers alongside)
+demo.py            Gradio app
+mdat/modules.py    DWConv_O, ODConv++, C3TR
+mdat/surgery.py    builds variants, custom trainer
+mdat/fog.py        fog generators            mdat/weather.py  dark and rain, + one entry point for all three
+mdat/analysis.py   matching, AP, slices (numpy only)      mdat/loss.py  optional Inner-IoU
+hopper/            Slurm scripts for GMU Hopper (see hopper/README.md)
+tests/             pytest suite
+```
+
+## Notes from a check on real VOC2007 data
+
+- VOC2007 annotations carry **no `occluded` flag**, so the occluded slice is the box-overlap proxy (about 44% of objects,
+  mostly overlapping people). Treat it as "crowded/overlapping". VOC2012 has the flag.
+- With a 32 px threshold only ~3% of objects were "small", so the default is 64 px. Check the per-slice object counts
+  printed by `evaluate.py` (and `n_gt` in `metrics.csv`) before trusting a slice score.
+- Persons dominate the five classes (about 77% of test objects), so per-class AP is noisy for bus/motorbike/bicycle on small test sets.

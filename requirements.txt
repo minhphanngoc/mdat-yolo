@@ -1,0 +1,11 @@
+# Install PyTorch first from https://pytorch.org/get-started/locally/ (pick your OS / CUDA version).
+#   macOS:   pip install torch torchvision           (Apple-silicon GPU is used automatically via MPS)
+#   Windows: use the command the PyTorch site gives for your CUDA version, or the CPU wheel.
+ultralytics>=8.3
+gradio>=4.40
+opencv-python
+numpy
+pandas
+matplotlib
+pyyaml
+pytest
