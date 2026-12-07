@@ -30,7 +30,7 @@ pytest                             # torch-free tests always run; module/surgery
 ## Pipeline
 
 ```bash
-python prepare_data.py --condition fog     # also: --condition dark, --condition rain (VOC2007 download ~900 MB)
+python prepare_data.py --condition fog     # also: --condition dark, --condition rain (downloads VOC; the reported runs use VOC2012 via the `paper` preset)
 python train.py --data data/vocfog/data.yaml    # variants: see --variants (default = the paper's 7 ablation rows)
 python evaluate.py                         # 5 severities, slices, FPS, params -> results/   (condition read from the dataset)
 python demo.py --runs fog=runs dark=runs_dark rain=runs_rain
@@ -44,12 +44,14 @@ Keep all commands in the project root (checkpoints store the `mdat.modules` clas
 
 | | `quick` | `full` | `paper` |
 |---|---|---|---|
-| Data | VOC2007 subset 300/100/200 | VOC2007 subset 2000/400/1000 | VOC2012 trainval, 70/20/10 split (paper) |
+| Data | VOC2007 subset 300/100/200 (smoke test) | VOC2007 subset 2000/400/1000 (early runs) | VOC2012 trainval, 70/20/10 split (paper) |
 | Degradation levels in train/val | 0-4 | 0-4 | 1-3 (light/medium/heavy), paper's fog algorithm |
 | Model | `yolov5nu` | `yolov5su` | `yolov5su` |
 | Start | pretrained | pretrained | random init |
 | Schedule | 3 epochs | 60 epochs | up to 300, patience 10, AdamW lr 0.001, batch 16, seed 42 |
 | Variants | 5 (leave-one-out) | 5 (leave-one-out) | 7 (paper's Table 8) |
+
+**All reported results use only PASCAL VOC 2012 (the `paper` preset).** The `quick` and `full` presets with VOC2007 subsets were used only for smoke tests and early development and are not part of the report.
 
 `paper` is as close to the paper's VOC-Foggy protocol as the text allows. Its optimiser and whether the paper started from
 pretrained weights are not stated; AdamW and random init are my choices (`SCRATCH = False` switches to pretrained).
@@ -98,7 +100,7 @@ Modules are swapped into the standard model after it is built (`mdat/surgery.py`
 - **Single runs**: the paper trained every model once and its gains are small (VOC-Foggy: 65.14 vs 64.98 for YOLOv5s in the
   comparison table, 65.14 vs 63.00 in the ablation table). A difference that size is not evidence without several seeds,
   so the reported study repeats every comparison with three seeds (`SEED` and `VARIANT_SET = "core"` in the notebook).
-- **Datasets/metrics**: VOC subsets, not RTTS/ExDark/Rainy; mAP@0.5 and mAP@[.5:.95] are computed by `mdat/analysis.py`
+- **Datasets/metrics**: a VOC2012 subset (five classes), not RTTS/ExDark/Rainy; mAP@0.5 and mAP@[.5:.95] are computed by `mdat/analysis.py`
   (COCO-style 101-point AP), not Ultralytics' `val`.
 
 ## Extra analyses
@@ -157,7 +159,10 @@ hopper/            Slurm scripts for GMU Hopper (see hopper/README.md)
 tests/             pytest suite
 ```
 
-## Notes from a check on real VOC2007 data
+## Early checks (not used in the report)
+
+These notes come from early development on VOC2007 subsets. The reported results use VOC2012 only.
+
 
 - VOC2007 annotations carry **no `occluded` flag**, so the occluded slice is the box-overlap proxy (about 44% of objects,
   mostly overlapping people). Treat it as "crowded/overlapping". VOC2012 has the flag.
